@@ -84,7 +84,7 @@ public class CaptureService extends Service {
 
         Notification notification = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("PRIME KILL DETECTOR")
-                .setContentText("Fast screen OCR is running")
+                .setContentText("Kill Feed scanning is running")
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
                 .setOngoing(true)
                 .build();
@@ -167,7 +167,7 @@ public class CaptureService extends Service {
                 null
         );
 
-        Log.d(TAG, "Fast screen capture started");
+        Log.d(TAG, "Screen capture started");
     }
 
     private void processScreen(ImageReader reader) {
@@ -222,23 +222,56 @@ public class CaptureService extends Service {
             );
 
             paddedBitmap.recycle();
+
             image.close();
             image = null;
 
-            recognizeText(bitmap);
+            recognizeKillFeed(bitmap);
 
         } catch (Exception e) {
             Log.e(TAG, "Screen processing error", e);
 
-            if (image != null) image.close();
+            if (image != null) {
+                image.close();
+            }
 
             processing.set(false);
         }
     }
 
-    private void recognizeText(Bitmap bitmap) {
+    private void recognizeKillFeed(Bitmap bitmap) {
 
-        InputImage inputImage = InputImage.fromBitmap(bitmap, 0);
+        Bitmap crop = null;
+
+        try {
+            // নিচের মাঝামাঝি Kill Feed অঞ্চল
+            int left = (int) (bitmap.getWidth() * 0.15);
+            int top = (int) (bitmap.getHeight() * 0.60);
+            int width = (int) (bitmap.getWidth() * 0.70);
+            int height = (int) (bitmap.getHeight() * 0.22);
+
+            width = Math.min(width, bitmap.getWidth() - left);
+            height = Math.min(height, bitmap.getHeight() - top);
+
+            crop = Bitmap.createBitmap(
+                    bitmap,
+                    left,
+                    top,
+                    width,
+                    height
+            );
+
+        } catch (Exception e) {
+            Log.e(TAG, "Kill Feed crop failed", e);
+            bitmap.recycle();
+            processing.set(false);
+            return;
+        }
+
+        bitmap.recycle();
+
+        InputImage inputImage = InputImage.fromBitmap(crop, 0);
+        final Bitmap cropToRecycle = crop;
 
         recognizer.process(inputImage)
                 .addOnSuccessListener(result -> {
@@ -251,15 +284,18 @@ public class CaptureService extends Service {
                     }
 
                     if (detectedText.length() > 0) {
-                        Log.d(TAG, "SCREEN TEXT:\n" + detectedText);
+                        Log.d(
+                                TAG,
+                                "KILL FEED TEXT:\n" + detectedText
+                        );
                     }
 
                 })
                 .addOnFailureListener(e ->
-                        Log.e(TAG, "OCR failed", e)
+                        Log.e(TAG, "Kill Feed OCR failed", e)
                 )
                 .addOnCompleteListener(task -> {
-                    bitmap.recycle();
+                    cropToRecycle.recycle();
                     processing.set(false);
                 });
     }
