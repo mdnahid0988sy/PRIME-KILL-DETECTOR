@@ -23,6 +23,10 @@ import android.util.Log;
 import android.view.WindowManager;
 import android.content.pm.ServiceInfo;
 
+import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.database.DatabaseReference;
+import com.google.firebase.database.FirebaseDatabase;
+
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.text.Text;
 import com.google.mlkit.vision.text.TextRecognition;
@@ -30,34 +34,66 @@ import com.google.mlkit.vision.text.TextRecognizer;
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
 
 import java.nio.ByteBuffer;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class CaptureService extends Service {
 
     private static final String TAG = "PRIME_CAPTURE";
     private static final String CHANNEL_ID = "prime_capture";
+
+    private static final String DB_URL =
+            "https://vexoic-d3960-default-rtdb.asia-southeast1.firebasedatabase.app/";
+
     private static final long OCR_INTERVAL_MS = 250L;
+    private static final long DUPLICATE_INTERVAL_MS = 3000L;
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
     private ImageReader imageReader;
     private TextRecognizer recognizer;
 
+    private DatabaseReference killFeedRef;
+
     private int screenWidth;
     private int screenHeight;
     private int screenDensity;
 
     private long lastOcrStartTime = 0L;
+    private long lastUploadTime = 0L;
+    private String lastEventKey = "";
+
     private final AtomicBoolean processing = new AtomicBoolean(false);
 
     @Override
     public void onCreate() {
         super.onCreate();
+
         createNotificationChannel();
 
         recognizer = TextRecognition.getClient(
                 TextRecognizerOptions.DEFAULT_OPTIONS
         );
+
+        FirebaseAuth auth = FirebaseAuth.getInstance();
+
+        if (auth.getCurrentUser() != null) {
+            String uid = auth.getCurrentUser().getUid();
+
+            killFeedRef = FirebaseDatabase
+                    .getInstance(DB_URL)
+                    .getReference()
+                    .child("publicBroadcast")
+                    .child(uid)
+                    .child("killFeed");
+
+            Log.d(TAG, "Firebase account connected: " + uid);
+        } else {
+            Log.e(TAG, "Firebase login required");
+        }
     }
 
     @Override
@@ -68,9 +104,16 @@ public class CaptureService extends Service {
             return START_NOT_STICKY;
         }
 
+        if (FirebaseAuth.getInstance().getCurrentUser() == null) {
+            Log.e(TAG, "Please login before capture");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
         int resultCode = intent.getIntExtra("resultCode", 0);
 
         Intent data;
+
         if (Build.VERSION.SDK_INT >= 33) {
             data = intent.getParcelableExtra("data", Intent.class);
         } else {
@@ -244,7 +287,6 @@ public class CaptureService extends Service {
         Bitmap crop = null;
 
         try {
-            // নিচের মাঝামাঝি Kill Feed অঞ্চল
             int left = (int) (bitmap.getWidth() * 0.15);
             int top = (int) (bitmap.getHeight() * 0.60);
             int width = (int) (bitmap.getWidth() * 0.70);
@@ -276,18 +318,16 @@ public class CaptureService extends Service {
         recognizer.process(inputImage)
                 .addOnSuccessListener(result -> {
 
-                    StringBuilder detectedText = new StringBuilder();
-
                     for (Text.TextBlock block : result.getTextBlocks()) {
-                        detectedText.append(block.getText())
-                                .append("\n");
-                    }
+                        for (Text.Line line : block.getLines()) {
 
-                    if (detectedText.length() > 0) {
-                        Log.d(
-                                TAG,
-                                "KILL FEED TEXT:\n" + detectedText
-                        );
+                            String detectedLine = line.getText().trim();
+
+                            if (!detectedLine.isEmpty()) {
+                                Log.d(TAG, "OCR: " + detectedLine);
+                                parseAndUpload(detectedLine);
+                            }
+                        }
                     }
 
                 })
@@ -298,6 +338,88 @@ public class CaptureService extends Service {
                     cropToRecycle.recycle();
                     processing.set(false);
                 });
+    }
+
+    private void parseAndUpload(String line) {
+
+        if (killFeedRef == null ||
+                FirebaseAuth.getInstance().getCurrentUser() == null) {
+            return;
+        }
+
+        // আপাতত Headshot / Knock / Elimination লেখা থাকা
+        // লাইনগুলোই শনাক্ত করার চেষ্টা করা হবে।
+        Pattern typePattern = Pattern.compile(
+                "(?i)\\b(headshot|knocked\\s*down|eliminated|kill)\\b"
+        );
+
+        Matcher typeMatcher = typePattern.matcher(line);
+
+        if (!typeMatcher.find()) {
+            return;
+        }
+
+        String killer = line.substring(0, typeMatcher.start()).trim();
+        String victim = line.substring(typeMatcher.end()).trim();
+
+        String weapon = "";
+
+        // অস্ত্রের নাম সাধারণত বন্ধনীর মধ্যে থাকে।
+        Matcher weaponMatcher = Pattern.compile("\\(([^)]*)\\)")
+                .matcher(victim);
+
+        if (weaponMatcher.find()) {
+            weapon = weaponMatcher.group(1).trim();
+            victim = victim.substring(0, weaponMatcher.start()).trim();
+        }
+
+        killer = cleanName(killer);
+        victim = cleanName(victim);
+
+        if (killer.isEmpty() || victim.isEmpty()) {
+            return;
+        }
+
+        if (killer.length() > 40 || victim.length() > 40) {
+            return;
+        }
+
+        String killType = typeMatcher.group(1);
+
+        String eventKey = killer + "|" + victim + "|" + killType + "|" + weapon;
+        long now = System.currentTimeMillis();
+
+        if (eventKey.equals(lastEventKey) &&
+                now - lastUploadTime < DUPLICATE_INTERVAL_MS) {
+            return;
+        }
+
+        lastEventKey = eventKey;
+        lastUploadTime = now;
+
+        Map<String, Object> event = new HashMap<>();
+        event.put("killer", killer);
+        event.put("victim", victim);
+        event.put("weapon", weapon);
+        event.put("killType", killType);
+        event.put("createdAt", now);
+        event.put("source", "PRIME_KILL_DETECTOR");
+
+        killFeedRef.push().setValue(event)
+                .addOnSuccessListener(unused ->
+                        Log.d(TAG, "Kill Feed uploaded: " + killer + " -> " + victim)
+                )
+                .addOnFailureListener(error ->
+                        Log.e(TAG, "Firebase upload failed", error)
+                );
+    }
+
+    private String cleanName(String name) {
+
+        return name
+                .replaceAll("[\\[\\]{}]", "")
+                .replaceAll("\\s+", " ")
+                .trim();
     }
 
     private void createNotificationChannel() {
