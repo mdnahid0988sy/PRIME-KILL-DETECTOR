@@ -9,8 +9,8 @@ import android.hardware.display.*;
 import android.media.*;
 import android.media.projection.*;
 import android.os.*;
-import android.util.*;
-import android.view.*;
+import android.util.DisplayMetrics;
+import android.view.WindowManager;
 
 import com.google.firebase.auth.FirebaseAuth;
 import com.google.firebase.database.*;
@@ -39,7 +39,6 @@ public class CaptureService extends Service {
     private ImageReader imageReader;
     private TextRecognizer recognizer;
 
-    private DatabaseReference rootRef;
     private DatabaseReference killFeedRef;
     private DatabaseReference statusRef;
     private DatabaseReference logsRef;
@@ -51,9 +50,10 @@ public class CaptureService extends Service {
     private long lastOcrStartTime;
     private long lastUploadTime;
     private String lastEventKey = "";
+    private String stopReason = "SERVICE_DESTROYED";
+    private boolean projectionStopping = false;
 
-    private final AtomicBoolean processing =
-        new AtomicBoolean(false);
+    private final AtomicBoolean processing = new AtomicBoolean(false);
 
     private void log(String message) {
         Log.d(TAG, message);
@@ -62,19 +62,16 @@ public class CaptureService extends Service {
             Map<String, Object> entry = new HashMap<>();
             entry.put("message", message);
             entry.put("createdAt", System.currentTimeMillis());
-
             logsRef.push().setValue(entry);
         }
     }
 
     private void setStatus(String value) {
-        Log.d(TAG, "STATUS: " + value);
-
         if (statusRef != null) {
             Map<String, Object> data = new HashMap<>();
             data.put("status", value);
             data.put("updatedAt", System.currentTimeMillis());
-
+            data.put("reason", stopReason);
             statusRef.updateChildren(data);
         }
     }
@@ -99,25 +96,26 @@ public class CaptureService extends Service {
 
         String uid = auth.getCurrentUser().getUid();
 
-        rootRef = FirebaseDatabase.getInstance(DB_URL)
+        DatabaseReference root = FirebaseDatabase
+            .getInstance(DB_URL)
             .getReference()
             .child("publicBroadcast")
             .child(uid);
 
-        killFeedRef = rootRef.child("killFeed");
-        statusRef = rootRef.child("detectorStatus");
-        logsRef = rootRef.child("detectorLogs");
+        killFeedRef = root.child("killFeed");
+        statusRef = root.child("detectorStatus");
+        logsRef = root.child("detectorLogs");
 
         setStatus("SERVICE_CREATED");
-        log("Firebase account authenticated");
+        log("Detector service created");
     }
 
     @Override
-    public int onStartCommand(
-        Intent intent, int flags, int startId) {
+    public int onStartCommand(Intent intent, int flags, int startId) {
 
         if (intent == null ||
             FirebaseAuth.getInstance().getCurrentUser() == null) {
+            stopReason = "MISSING_INTENT_OR_LOGIN";
             log("ERROR: Intent or Firebase login missing");
             stopSelf();
             return START_NOT_STICKY;
@@ -126,7 +124,6 @@ public class CaptureService extends Service {
         int resultCode = intent.getIntExtra("resultCode", 0);
 
         Intent data;
-
         if (Build.VERSION.SDK_INT >= 33) {
             data = intent.getParcelableExtra("data", Intent.class);
         } else {
@@ -134,18 +131,18 @@ public class CaptureService extends Service {
         }
 
         if (data == null) {
+            stopReason = "SCREEN_CAPTURE_DATA_MISSING";
             log("ERROR: Screen capture data missing");
             stopSelf();
             return START_NOT_STICKY;
         }
 
-        Notification notification =
-            new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("PRIME KILL DETECTOR")
-                .setContentText("Kill Feed detection running")
-                .setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setOngoing(true)
-                .build();
+        Notification notification = new Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("PRIME KILL DETECTOR")
+            .setContentText("Kill Feed detection running")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setOngoing(true)
+            .build();
 
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(
@@ -165,6 +162,7 @@ public class CaptureService extends Service {
             projection = manager.getMediaProjection(resultCode, data);
 
             if (projection == null) {
+                stopReason = "MEDIA_PROJECTION_UNAVAILABLE";
                 log("ERROR: MediaProjection unavailable");
                 stopSelf();
                 return START_NOT_STICKY;
@@ -173,6 +171,7 @@ public class CaptureService extends Service {
             startCapture();
 
         } catch (Exception e) {
+            stopReason = "CAPTURE_START_ERROR";
             log("CAPTURE START ERROR: " + e.getMessage());
             setStatus("CAPTURE_ERROR");
             stopSelf();
@@ -204,9 +203,12 @@ public class CaptureService extends Service {
             new MediaProjection.Callback() {
                 @Override
                 public void onStop() {
-                    log("Screen capture stopped");
-                    setStatus("CAPTURE_STOPPED");
-                    stopSelf();
+                    if (!projectionStopping) {
+                        stopReason = "MEDIA_PROJECTION_STOPPED";
+                        log("Screen capture permission/session stopped");
+                        setStatus("CAPTURE_STOPPED");
+                        stopSelf();
+                    }
                 }
             },
             null
@@ -229,7 +231,7 @@ public class CaptureService extends Service {
         );
 
         setStatus("CAPTURE_RUNNING");
-        log("Screen capture started successfully");
+        log("Screen capture started");
     }
 
     private void processScreen(ImageReader reader) {
@@ -324,14 +326,11 @@ public class CaptureService extends Service {
 
         recognizer.process(input)
             .addOnSuccessListener(result -> {
-
                 for (Text.TextBlock block : result.getTextBlocks()) {
                     for (Text.Line line : block.getLines()) {
-
                         String text = line.getText().trim();
 
                         if (!text.isEmpty()) {
-                            log("OCR DETECTED: " + text);
                             parseAndUpload(text);
                         }
                     }
@@ -350,48 +349,52 @@ public class CaptureService extends Service {
 
         if (killFeedRef == null ||
             FirebaseAuth.getInstance().getCurrentUser() == null) {
-            log("UPLOAD SKIPPED: Firebase unavailable");
             return;
         }
 
-        Pattern typePattern = Pattern.compile(
-            "(?i)\\b(headshot|knocked\\s*down|eliminated|kill)\\b"
+        /*
+         * Strict format:
+         * Killer Headshot Victim (Weapon)
+         * Killer Knocked Down Victim (Weapon)
+         * Killer Eliminated Victim (Weapon)
+         *
+         * Generic words such as KILL are not accepted.
+         */
+
+        Pattern pattern = Pattern.compile(
+            "^(.{2,40}?)\\s+" +
+            "(Headshot|Knocked\\s*Down|Eliminated)\\s+" +
+            "(.{2,40}?)\\s*\\(([^()]{2,35})\\)\\s*$",
+            Pattern.CASE_INSENSITIVE
         );
 
-        Matcher typeMatcher = typePattern.matcher(line);
+        Matcher matcher = pattern.matcher(line.trim());
 
-        if (!typeMatcher.find()) return;
-
-        String killer =
-            line.substring(0, typeMatcher.start()).trim();
-
-        String victim =
-            line.substring(typeMatcher.end()).trim();
-
-        String weapon = "";
-
-        Matcher weaponMatcher =
-            Pattern.compile("\\(([^)]*)\\)").matcher(victim);
-
-        if (weaponMatcher.find()) {
-            weapon = weaponMatcher.group(1).trim();
-            victim = victim.substring(0, weaponMatcher.start()).trim();
-        }
-
-        killer = cleanName(killer);
-        victim = cleanName(victim);
-
-        if (killer.isEmpty() || victim.isEmpty()) {
-            log("PARSE FAILED: Incomplete names");
+        if (!matcher.matches()) {
             return;
         }
 
-        if (killer.length() > 40 || victim.length() > 40) {
-            log("PARSE FAILED: Name too long");
+        String killer = cleanName(matcher.group(1));
+        String killType = matcher.group(2).trim();
+        String victim = cleanName(matcher.group(3));
+        String weapon = matcher.group(4).trim();
+
+        if (killer.isEmpty() || victim.isEmpty() || weapon.isEmpty()) {
             return;
         }
 
-        String killType = typeMatcher.group(1);
+        if (isBlockedName(killer) || isBlockedName(victim)) {
+            log("REJECTED: App/system text detected");
+            return;
+        }
+
+        String eventStatus;
+
+        if (killType.equalsIgnoreCase("Knocked Down")) {
+            eventStatus = "DOWNED";
+        } else {
+            eventStatus = "FINISHED";
+        }
 
         String eventKey =
             killer + "|" + victim + "|" + killType + "|" + weapon;
@@ -406,30 +409,42 @@ public class CaptureService extends Service {
         lastEventKey = eventKey;
         lastUploadTime = now;
 
-        log("KILL DETECTED: " + killer + " -> " + victim);
-
         Map<String, Object> event = new HashMap<>();
-
         event.put("killer", killer);
         event.put("victim", victim);
         event.put("weapon", weapon);
         event.put("killType", killType);
+        event.put("status", eventStatus);
         event.put("createdAt", now);
         event.put("source", "PRIME_KILL_DETECTOR");
 
-        final String finalKiller = killer;
-        final String finalVictim = victim;
+        log("VALID EVENT: " + killer + " -> " + victim +
+            " | " + eventStatus);
+
+        final String uploadedKiller = killer;
+        final String uploadedVictim = victim;
 
         killFeedRef.push().setValue(event)
             .addOnSuccessListener(unused -> {
                 log("UPLOAD SUCCESS: " +
-                    finalKiller + " -> " + finalVictim);
+                    uploadedKiller + " -> " + uploadedVictim);
                 setStatus("UPLOAD_SUCCESS");
             })
             .addOnFailureListener(error -> {
                 log("UPLOAD FAILED: " + error.getMessage());
                 setStatus("UPLOAD_FAILED");
             });
+    }
+
+    private boolean isBlockedName(String name) {
+        String value = name.toUpperCase(Locale.ROOT)
+            .replaceAll("[^A-Z0-9]", "");
+
+        return value.equals("PRIME") ||
+            value.equals("DETECTOR") ||
+            value.equals("OCR") ||
+            value.equals("KILL") ||
+            value.equals("PRIMEKILLDETECTOR");
     }
 
     private String cleanName(String name) {
@@ -440,15 +455,12 @@ public class CaptureService extends Service {
     }
 
     private void createNotificationChannel() {
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-
-            NotificationChannel channel =
-                new NotificationChannel(
-                    CHANNEL_ID,
-                    "PRIME Screen Capture",
-                    NotificationManager.IMPORTANCE_LOW
-                );
+            NotificationChannel channel = new NotificationChannel(
+                CHANNEL_ID,
+                "PRIME Screen Capture",
+                NotificationManager.IMPORTANCE_LOW
+            );
 
             NotificationManager manager =
                 getSystemService(NotificationManager.class);
@@ -461,6 +473,9 @@ public class CaptureService extends Service {
     public void onDestroy() {
 
         setStatus("SERVICE_STOPPED");
+        log("SERVICE DESTROYED: " + stopReason);
+
+        projectionStopping = true;
 
         if (virtualDisplay != null) {
             virtualDisplay.release();
