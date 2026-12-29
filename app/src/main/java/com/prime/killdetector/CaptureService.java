@@ -17,6 +17,7 @@ import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.WindowManager;
@@ -35,6 +36,7 @@ public class CaptureService extends Service {
 
     private static final String TAG = "PRIME_CAPTURE";
     private static final String CHANNEL_ID = "prime_capture";
+    private static final long OCR_INTERVAL_MS = 250L;
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -45,6 +47,7 @@ public class CaptureService extends Service {
     private int screenHeight;
     private int screenDensity;
 
+    private long lastOcrStartTime = 0L;
     private final AtomicBoolean processing = new AtomicBoolean(false);
 
     @Override
@@ -67,7 +70,12 @@ public class CaptureService extends Service {
 
         int resultCode = intent.getIntExtra("resultCode", 0);
 
-        Intent data = (Intent) intent.getParcelableExtra("data");
+        Intent data;
+        if (Build.VERSION.SDK_INT >= 33) {
+            data = intent.getParcelableExtra("data", Intent.class);
+        } else {
+            data = intent.getParcelableExtra("data");
+        }
 
         if (data == null) {
             stopSelf();
@@ -76,7 +84,7 @@ public class CaptureService extends Service {
 
         Notification notification = new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("PRIME KILL DETECTOR")
-                .setContentText("Game screen capture is running")
+                .setContentText("Fast screen OCR is running")
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
                 .setOngoing(true)
                 .build();
@@ -119,7 +127,6 @@ public class CaptureService extends Service {
                 (WindowManager) getSystemService(WINDOW_SERVICE);
 
         DisplayMetrics metrics = new DisplayMetrics();
-
         windowManager.getDefaultDisplay().getRealMetrics(metrics);
 
         screenWidth = metrics.widthPixels;
@@ -145,7 +152,7 @@ public class CaptureService extends Service {
         );
 
         imageReader.setOnImageAvailableListener(
-                reader -> processScreen(reader),
+                this::processScreen,
                 null
         );
 
@@ -160,10 +167,18 @@ public class CaptureService extends Service {
                 null
         );
 
-        Log.d(TAG, "Screen capture started");
+        Log.d(TAG, "Fast screen capture started");
     }
 
     private void processScreen(ImageReader reader) {
+
+        long now = SystemClock.elapsedRealtime();
+
+        if (now - lastOcrStartTime < OCR_INTERVAL_MS) {
+            Image skipped = reader.acquireLatestImage();
+            if (skipped != null) skipped.close();
+            return;
+        }
 
         if (!processing.compareAndSet(false, true)) {
             Image skipped = reader.acquireLatestImage();
@@ -181,13 +196,13 @@ public class CaptureService extends Service {
                 return;
             }
 
-            Image.Plane plane = image.getPlanes()[0];
+            lastOcrStartTime = SystemClock.elapsedRealtime();
 
+            Image.Plane plane = image.getPlanes()[0];
             ByteBuffer buffer = plane.getBuffer();
 
             int pixelStride = plane.getPixelStride();
             int rowStride = plane.getRowStride();
-
             int paddedWidth = rowStride / pixelStride;
 
             Bitmap paddedBitmap = Bitmap.createBitmap(
@@ -207,7 +222,6 @@ public class CaptureService extends Service {
             );
 
             paddedBitmap.recycle();
-
             image.close();
             image = null;
 
@@ -237,10 +251,7 @@ public class CaptureService extends Service {
                     }
 
                     if (detectedText.length() > 0) {
-                        Log.d(
-                                TAG,
-                                "SCREEN TEXT:\n" + detectedText
-                        );
+                        Log.d(TAG, "SCREEN TEXT:\n" + detectedText);
                     }
 
                 })
