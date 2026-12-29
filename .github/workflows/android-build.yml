@@ -1,4 +1,3 @@
-
 name: PRIME KILL DETECTOR APK
 
 on:
@@ -6,8 +5,11 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  build:
+  build-and-release:
     runs-on: ubuntu-latest
 
     steps:
@@ -26,10 +28,27 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build APK
-        run: gradle assembleDebug
+        run: |
+          gradle assembleDebug \
+            -PVERSION_CODE=${{ github.run_number }} \
+            -PVERSION_NAME=1.0.${{ github.run_number }}
 
-      - name: Upload APK
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk PRIME-KILL-DETECTOR.apk
+
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PRIME-KILL-DETECTOR-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: PRIME-KILL-DETECTOR.apk
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: PRIME KILL DETECTOR v1.0.${{ github.run_number }}
+          body: |
+            Automatic release from commit ${{ github.sha }}.
+            App version: 1.0.${{ github.run_number }}
+          files: PRIME-KILL-DETECTOR.apk
+          make_latest: true
