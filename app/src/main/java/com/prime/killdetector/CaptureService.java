@@ -347,8 +347,6 @@ public class CaptureService extends Service {
             return;
         }
 
-        // আপাতত Headshot / Knock / Elimination লেখা থাকা
-        // লাইনগুলোই শনাক্ত করার চেষ্টা করা হবে।
         Pattern typePattern = Pattern.compile(
                 "(?i)\\b(headshot|knocked\\s*down|eliminated|kill)\\b"
         );
@@ -364,7 +362,6 @@ public class CaptureService extends Service {
 
         String weapon = "";
 
-        // অস্ত্রের নাম সাধারণত বন্ধনীর মধ্যে থাকে।
         Matcher weaponMatcher = Pattern.compile("\\(([^)]*)\\)")
                 .matcher(victim);
 
@@ -405,9 +402,12 @@ public class CaptureService extends Service {
         event.put("createdAt", now);
         event.put("source", "PRIME_KILL_DETECTOR");
 
+        final String uploadedKiller = killer;
+        final String uploadedVictim = victim;
+
         killFeedRef.push().setValue(event)
                 .addOnSuccessListener(unused ->
-                        Log.d(TAG, "Kill Feed uploaded: " + killer + " -> " + victim)
+                        Log.d(TAG, "Kill Feed uploaded: " + uploadedKiller + " -> " + uploadedVictim)
                 )
                 .addOnFailureListener(error ->
                         Log.e(TAG, "Firebase upload failed", error)
