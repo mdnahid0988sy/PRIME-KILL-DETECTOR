@@ -1,7 +1,12 @@
-
 plugins {
     id 'com.android.application'
 }
+
+def appVersionCode = providers.gradleProperty('VERSION_CODE')
+        .orElse('1').get().toInteger()
+
+def appVersionName = providers.gradleProperty('VERSION_NAME')
+        .orElse('1.0').get()
 
 android {
     namespace 'com.prime.killdetector'
@@ -11,8 +16,8 @@ android {
         applicationId 'com.prime.killdetector'
         minSdk 23
         targetSdk 35
-        versionCode 1
-        versionName '1.0'
+        versionCode appVersionCode
+        versionName appVersionName
     }
 }
 
